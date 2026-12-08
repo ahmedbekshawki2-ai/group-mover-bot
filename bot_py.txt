@@ -1,0 +1,843 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+بوت «نقل الجروب» — يساعدك تنقل أعضاء جروب قديم لجروب جديد.
+
+اللي بيعمله:
+  • يعمل لينك دخول للجروب الجديد بطلب انضمام.
+  • يوافق على طلبات الانضمام أول ما تيجي (اختياري).
+  • يرحّب بكل واحد يدخل.
+  • يعدّ كام واحد طلب، وكام واحد دخل، وكام واحد خرج.
+  • يبعت إعلان بلينك الجديد في الجروب القديم ويثبّته.
+
+اللي مش بيعمله (مهم):
+  • مش بينقل الأعضاء لوحده، ومش بيبعت رسالة خاصة لحد ما يبدأ هو البوت.
+  • تليجرام نفسها مش بتسمح بكده لأي بوت.
+
+التشغيل:
+    cp .env.example .env      # وحط التوكن
+    python3 bot.py
+"""
+
+from __future__ import annotations
+
+import asyncio
+import csv
+import html
+import io
+import json
+import logging
+import os
+import time
+from datetime import datetime, timezone
+from typing import Any
+
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    Chat,
+    ChatJoinRequest,
+    ChatMemberUpdated,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
+
+# --------------------------------------------------------------------------
+# الإعدادات (كلها من متغيرات البيئة — مفيش سر جوه الكود)
+# --------------------------------------------------------------------------
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+STATE_FILE = os.getenv("STATE_FILE", "state.json")
+RUN_MODE = os.getenv("RUN_MODE", "polling").strip().lower()     # polling | webhook
+WEBHOOK_URL = (os.getenv("WEBHOOK_URL", "").strip()
+               or os.getenv("RENDER_EXTERNAL_URL", "").strip())  # Render بيحط اللينك لوحده
+WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "/webhook").strip()
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
+PORT = int(os.getenv("PORT", "8080") or 8080)
+
+ALLOWED_UPDATES = [
+    "message",
+    "callback_query",
+    "chat_join_request",
+    "chat_member",
+    "my_chat_member",
+]
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("mover-bot")
+
+DEFAULT_WELCOME = "أهلاً بيك يا {name} 👋\nنوّرت الجروب."
+DEFAULT_ANNOUNCE = (
+    "📢 <b>بننقل الجروب</b>\n\n"
+    "خلاص بقى لنا مكان جديد، وكل الكلام والفايدة هناك.\n"
+    "ادخل من اللينك اللي تحت 👇"
+)
+
+router = Router()
+
+
+# --------------------------------------------------------------------------
+# التخزين: ملف JSON صغير
+# --------------------------------------------------------------------------
+
+class State:
+    """ملف واحد صغير فيه إعدادات كل جروب والأرقام."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.data: dict[str, Any] = {"groups": {}}
+        self._lock = asyncio.Lock()
+        self.load()
+
+    def load(self) -> None:
+        try:
+            with open(self.path, encoding="utf-8") as fh:
+                self.data = json.load(fh)
+        except FileNotFoundError:
+            self.data = {"groups": {}}
+        except (json.JSONDecodeError, OSError) as exc:
+            log.warning("مش قادر أقرا %s (%s) — هبدأ من جديد", self.path, exc)
+            self.data = {"groups": {}}
+        self.data.setdefault("groups", {})
+
+    async def save(self) -> None:
+        async with self._lock:
+            tmp = f"{self.path}.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(self.data, fh, ensure_ascii=False, indent=1)
+            os.replace(tmp, self.path)
+
+    def group(self, chat_id: int, title: str | None = None) -> dict[str, Any]:
+        key = str(chat_id)
+        g = self.data["groups"].get(key)
+        if g is None:
+            g = {
+                "chat_id": chat_id,
+                "title": title or "",
+                "welcome_on": True,
+                "welcome_text": None,
+                "auto_approve": True,
+                "invite_link": None,
+                "announce_text": None,
+                "announced_to": None,
+                "requests": 0,
+                "approved": 0,
+                "join_failed": 0,
+                "joined": 0,
+                "left": 0,
+                "members": {},
+                "created_at": now_iso(),
+            }
+            self.data["groups"][key] = g
+        elif title and not g.get("title"):
+            g["title"] = title
+        return g
+
+    def groups(self) -> list[dict[str, Any]]:
+        return list(self.data["groups"].values())
+
+
+STATE: State | None = None
+BOT: Bot | None = None
+ME_ID: int = 0
+ME_USERNAME: str = ""
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def state() -> State:
+    assert STATE is not None
+    return STATE
+
+
+# --------------------------------------------------------------------------
+# أدوات
+# --------------------------------------------------------------------------
+
+def esc(text: str | None) -> str:
+    return html.escape(text or "")
+
+
+def display_name(user) -> str:
+    if user is None:
+        return "صاحبك"
+    name = " ".join(part for part in [user.first_name, user.last_name] if part).strip()
+    return name or (f"@{user.username}" if user.username else "صاحبك")
+
+
+def remember_member(g: dict[str, Any], user) -> None:
+    """بنسجل مين دخل (آخر 5000 واحد) عشان تقدر تصدّرهم."""
+    members = g.setdefault("members", {})
+    members[str(user.id)] = {
+        "name": display_name(user),
+        "username": user.username or "",
+        "at": now_iso(),
+    }
+    if len(members) > 5000:
+        for key in list(members)[: len(members) - 5000]:
+            members.pop(key, None)
+
+
+def members_csv(g: dict[str, Any]) -> bytes:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["user_id", "name", "username", "time_utc"])
+    for uid, info in g.get("members", {}).items():
+        writer.writerow([uid, info.get("name", ""), info.get("username", ""), info.get("at", "")])
+    # BOM عشان الإكسل يفتح العربي صح
+    return ("\ufeff" + buf.getvalue()).encode("utf-8")
+
+
+_WELCOMED: dict[str, dict[str, float]] = {}
+
+
+def already_welcomed(chat_id: int, user_id: int, window_sec: float = 120.0) -> bool:
+    """تليجرام ممكن تبعت نفس الدخول مرتين (تحديث عضوية + رسالة أعضاء جدد)،
+    فبنسجل مين رحّبنا بيه عشان ميبقاش فيه ترحيب مكرر."""
+    now = time.time()
+    bucket = _WELCOMED.setdefault(str(chat_id), {})
+    for key, ts in list(bucket.items()):
+        if now - ts > 600:
+            bucket.pop(key, None)
+    key = str(user_id)
+    if key in bucket and now - bucket[key] < window_sec:
+        return True
+    bucket[key] = now
+    return False
+
+
+def welcome_text_for(g: dict[str, Any], name: str) -> str:
+    template = g.get("welcome_text") or DEFAULT_WELCOME
+    try:
+        return template.format(name=name)
+    except (KeyError, IndexError, ValueError):
+        return f"{template}\n\n{name}"
+
+
+async def bot_rights(chat_id: int) -> dict[str, bool]:
+    """بيرجع صلاحيات البوت في الجروب. لو مش موجود/مش أدمن بيرجع False من غير ما يوقع."""
+    rights = {
+        "in_chat": False,
+        "is_admin": False,
+        "can_invite_users": False,
+        "can_pin_messages": False,
+        "can_manage_chat": False,
+    }
+    assert BOT is not None
+    try:
+        member = await BOT.get_chat_member(chat_id, ME_ID)
+    except (TelegramBadRequest, TelegramForbiddenError) as exc:
+        log.info("rights check failed chat=%s: %s", chat_id, exc)
+        return rights
+    rights["in_chat"] = True
+    status = getattr(member, "status", "")
+    rights["is_admin"] = status in ("administrator", "creator")
+    for key in ("can_invite_users", "can_pin_messages", "can_manage_chat"):
+        rights[key] = bool(getattr(member, key, False))
+    return rights
+
+
+def rights_report(rights: dict[str, bool]) -> str:
+    def mark(ok: bool) -> str:
+        return "✅" if ok else "❌"
+
+    lines = [
+        f"{mark(rights['in_chat'])} البوت موجود في الجروب",
+        f"{mark(rights['is_admin'])} البوت أدمن",
+        f"{mark(rights['can_invite_users'])} صلاحية «إضافة مستخدمين» (بها بشوف طلبات الدخول)",
+        f"{mark(rights['can_pin_messages'])} صلاحية «تثبيت الرسائل»",
+    ]
+    if not rights["is_admin"]:
+        lines.append("")
+        lines.append(
+            "<b>اعمل إيه:</b> افتح الجروب ← اسم الجروب ← المشرفين ← "
+            "إضافة مشرف ← اختار البوت ← وفعّل «إضافة مستخدمين» و«تثبيت الرسائل»."
+        )
+    elif not rights["can_invite_users"]:
+        lines.append("")
+        lines.append(
+            "لازم تفعّل «إضافة مستخدمين» للبوت، وإلا تليجرام مش هتبعتله طلبات الدخول."
+        )
+    return "\n".join(lines)
+
+
+async def is_group_admin(chat_id: int, user_id: int) -> bool:
+    assert BOT is not None
+    try:
+        member = await BOT.get_chat_member(chat_id, user_id)
+    except Exception:  # noqa: BLE001
+        return False
+    return getattr(member, "status", "") in ("administrator", "creator")
+
+
+async def member_count(chat_id: int) -> int | None:
+    assert BOT is not None
+    try:
+        return await BOT.get_chat_member_count(chat_id)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+# --------------------------------------------------------------------------
+# /start و /help
+# --------------------------------------------------------------------------
+
+HELP_PRIVATE = (
+    "<b>بوت نقل الجروب</b>\n\n"
+    "أنا بساعدك تنقل أعضاء جروب قديم لجروب جديد.\n\n"
+    "<b>الخطوات:</b>\n"
+    "١) ضيفني في <b>الجروب الجديد</b> وخليني <b>أدمن</b> "
+    "(وفعّل «إضافة مستخدمين» و«تثبيت الرسائل»).\n"
+    "٢) اكتب في الجروب: <code>/setup</code>\n"
+    "٣) اكتب: <code>/link</code> — هعملك لينك دخول.\n"
+    "٤) ضيفني في <b>الجروب القديم</b> كمان (أدمن عشان أقدر أثبّت)، "
+    "وبعدها اكتب في الجروب الجديد: <code>/announce @اسم_الجروب_القديم</code>\n\n"
+    "وبعدها أنا بوافق على اللي بيطلبوا الدخول وأرحّب بيهم وأعدّهم.\n\n"
+    "<b>ملاحظة مهمة:</b> أنا مش بنقل الناس لوحدي ومش ببعتلهم رسايل خاصة — "
+    "تليجرام مش بتسمح بكده. أنا بسهّل الدخول وبعدّ اللي دخل."
+)
+
+
+@router.message(CommandStart())
+async def cmd_start(message: Message) -> None:
+    await message.answer(HELP_PRIVATE)
+
+
+@router.message(Command("help"))
+async def cmd_help(message: Message) -> None:
+    await message.answer(HELP_PRIVATE)
+
+
+# --------------------------------------------------------------------------
+# /setup
+# --------------------------------------------------------------------------
+
+async def setup_chat(chat: Chat, reply) -> None:
+    g = state().group(chat.id, chat.title)
+    rights = await bot_rights(chat.id)
+    await state().save()
+
+    lines = [
+        f"<b>{esc(chat.title or 'الجروب')}</b>",
+        "اتسجل عندي كـ<b>الجروب الجديد</b> ✅",
+        "",
+        "<b>صلاحياتي:</b>",
+        rights_report(rights),
+    ]
+    if rights["is_admin"] and rights["can_invite_users"]:
+        lines.append("")
+        lines.append("تمام. اكتب <code>/link</code> عشان أعملك لينك الدخول.")
+    await reply("\n".join(lines))
+
+
+@router.message(Command("setup"))
+async def cmd_setup(message: Message) -> None:
+    if message.chat.type == "private":
+        await message.answer("الأمر ده بيشتغل جوه الجروب. ضيفني في الجروب الأول 🙏")
+        return
+    if not await is_group_admin(message.chat.id, message.from_user.id):
+        await message.answer("الأمر ده للمشرفين بس.")
+        return
+    await setup_chat(message.chat, message.answer)
+
+
+@router.my_chat_member()
+async def on_my_chat_member(update: ChatMemberUpdated) -> None:
+    chat = update.chat
+    new_status = getattr(update.new_chat_member, "status", "")
+    if new_status in ("administrator", "member"):
+        g = state().group(chat.id, chat.title)
+        await state().save()
+        if new_status == "administrator":
+            await safe_send(
+                chat.id,
+                "شكراً على الترقية 🙏\n"
+                "اكتب <code>/setup</code> عشان نبدأ، وبعدها <code>/link</code>.",
+            )
+        else:
+            await safe_send(
+                chat.id,
+                "أنا موجود، بس محتاج أكون <b>أدمن</b> عشان أقدر أوافق على طلبات الدخول "
+                "وأثبّت الإعلان.\n"
+                "الجروب ← المشرفين ← إضافة مشرف ← اختارني ← فعّل "
+                "«إضافة مستخدمين» و«تثبيت الرسائل».",
+            )
+        log.info("bot added to chat=%s (%s) status=%s", chat.id, chat.title, new_status)
+
+
+# --------------------------------------------------------------------------
+# /link
+# --------------------------------------------------------------------------
+
+async def safe_send(chat_id: int, text: str, **kwargs) -> bool:
+    assert BOT is not None
+    try:
+        await BOT.send_message(chat_id, text, **kwargs)
+        return True
+    except (TelegramBadRequest, TelegramForbiddenError) as exc:
+        log.warning("send to %s failed: %s", chat_id, exc)
+        return False
+
+
+async def ensure_invite_link(chat_id: int, force: bool = False) -> tuple[str | None, str | None]:
+    """بيرجع (اللينك, رسالة الخطأ). بيعيد استخدام اللينك المحفوظ لو موجود."""
+    g = state().group(chat_id)
+    if g.get("invite_link") and not force:
+        return g["invite_link"], None
+    assert BOT is not None
+    try:
+        link_obj = await BOT.create_chat_invite_link(
+            chat_id=chat_id, name="نقل الجروب", creates_join_request=True
+        )
+    except (TelegramBadRequest, TelegramForbiddenError) as exc:
+        return None, str(exc)
+    g["invite_link"] = link_obj.invite_link
+    await state().save()
+    return link_obj.invite_link, None
+
+
+@router.message(Command("link"))
+async def cmd_link(message: Message, command: CommandObject) -> None:
+    if message.chat.type == "private":
+        await message.answer("الأمر ده بيشتغل جوه الجروب.")
+        return
+    if not await is_group_admin(message.chat.id, message.from_user.id):
+        await message.answer("الأمر ده للمشرفين بس.")
+        return
+
+    chat = message.chat
+    g = state().group(chat.id, chat.title)
+    rights = await bot_rights(chat.id)
+    if not rights["is_admin"] or not rights["can_invite_users"]:
+        await message.answer(
+            "مش هقدر أعمل لينك من غير صلاحية «إضافة مستخدمين».\n\n" + rights_report(rights)
+        )
+        return
+
+    force = (command.args or "").strip().lower() == "new"
+    link, err = await ensure_invite_link(chat.id, force=force)
+    if not link:
+        await message.answer(
+            "تليجرام رفضت أعمل لينك 🙏\n"
+            f"<code>{esc(err or '')}</code>\n\n"
+            "اتأكد إن البوت أدمن وفعّال له «إضافة مستخدمين»."
+        )
+        return
+
+    announce = g.get("announce_text") or DEFAULT_ANNOUNCE
+    await message.answer(
+        "✅ لينك الدخول (بيطلب موافقة، وأنا بوافق على طول):\n"
+        f"<code>{esc(link)}</code>\n\n"
+        "<b>هبعت ده في الجروب القديم:</b>\n"
+        f"—————\n{announce}\n—————\n\n"
+        "عايز تغيّر الكلام؟ اكتب <code>/announcetext النص الجديد</code>\n"
+        "عايز لينك جديد (لو ده اتقفل)؟ اكتب <code>/link new</code>\n"
+        "جاهز؟ ضيفني في الجروب القديم كأدمن، وبعدها اكتب هنا:\n"
+        "<code>/announce @اسم_الجروب_القديم</code>",
+        reply_markup=share_keyboard(link),
+    )
+
+
+def share_keyboard(link: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="ادخل الجروب الجديد 👇", url=link)]]
+    )
+
+
+@router.message(Command("announcetext"))
+async def cmd_announce_text(message: Message, command: CommandObject) -> None:
+    if message.chat.type == "private":
+        await message.answer("الأمر ده بيشتغل جوه الجروب.")
+        return
+    if not await is_group_admin(message.chat.id, message.from_user.id):
+        await message.answer("الأمر ده للمشرفين بس.")
+        return
+    text = (command.args or "").strip()
+    g = state().group(message.chat.id, message.chat.title)
+    if not text:
+        await message.answer(
+            "اكتب النص بعد الأمر. مثال:\n"
+            "<code>/announcetext الجروب الجديد جاهز، ادخلوا من اللينك 👇</code>\n\n"
+            "وللرجوع للكلام الافتراضي: <code>/announcetext -</code>"
+        )
+        return
+    g["announce_text"] = None if text == "-" else text
+    await state().save()
+    await message.answer("تمام، حفظت كلام الإعلان ✅")
+
+
+# --------------------------------------------------------------------------
+# /announce
+# --------------------------------------------------------------------------
+
+@router.message(Command("announce"))
+async def cmd_announce(message: Message, command: CommandObject) -> None:
+    if message.chat.type == "private":
+        await message.answer("الأمر ده بيشتغل جوه الجروب الجديد.")
+        return
+    if not await is_group_admin(message.chat.id, message.from_user.id):
+        await message.answer("الأمر ده للمشرفين بس.")
+        return
+
+    g = state().group(message.chat.id, message.chat.title)
+    link = g.get("invite_link")
+    if not link:
+        link, err = await ensure_invite_link(message.chat.id)
+        if not link:
+            await message.answer(
+                "مش قادر أعمل لينك 🙏\n"
+                f"<code>{esc(err or '')}</code>\n\n"
+                "اتأكد إني أدمن وفعّال لي «إضافة مستخدمين»."
+            )
+            return
+
+    target = (command.args or "").strip()
+    if not target and g.get("announced_to"):
+        target = str(g["announced_to"])
+    if not target:
+        await message.answer(
+            "اكتب اسم أو رقم الجروب القديم بعد الأمر:\n"
+            "<code>/announce @old_group</code>\n"
+            "أو <code>/announce -1001234567890</code>\n\n"
+            "وممكن كمان <code>/announce https://t.me/old_group</code>"
+        )
+        return
+
+    chat_ref: Any = target
+    if target.startswith("https://t.me/"):
+        chat_ref = "@" + target[len("https://t.me/"):].strip("/")
+    elif target.lstrip("-").isdigit():
+        chat_ref = int(target)
+
+    announce = g.get("announce_text") or DEFAULT_ANNOUNCE
+    assert BOT is not None
+    try:
+        sent = await BOT.send_message(
+            chat_ref, announce, reply_markup=share_keyboard(link)
+        )
+    except (TelegramBadRequest, TelegramForbiddenError) as exc:
+        await message.answer(
+            "مش قادر أبعت في الجروب ده 🙏\n"
+            f"<code>{esc(str(exc))}</code>\n\n"
+            "<b>اتأكد من:</b>\n"
+            "• إني عضو في الجروب القديم (والأحسن أدمن)\n"
+            "• إن الاسم أو الرقم مظبوط\n"
+            "• إن الكتابة مسموحة في الجروب"
+        )
+        return
+
+    pinned = False
+    try:
+        await BOT.pin_chat_message(chat_id=sent.chat.id, message_id=sent.message_id)
+        pinned = True
+    except (TelegramBadRequest, TelegramForbiddenError) as exc:
+        log.info("pin failed in %s: %s", sent.chat.id, exc)
+
+    g["announced_to"] = sent.chat.id
+    await state().save()
+
+    if pinned:
+        await message.answer("اتبعت في الجروب القديم واتثبّت ✅")
+    else:
+        await message.answer(
+            "اتبعت في الجروب القديم ✅\n"
+            "بس مش قادر أثبّتها — ثبّتها بإيدك (اضغط على الرسالة ← تثبيت)، "
+            "أو خليني أدمن في الجروب القديم وفعّل «تثبيت الرسائل»."
+        )
+
+
+# --------------------------------------------------------------------------
+# طلبات الانضمام والترحيب والعدّ
+# --------------------------------------------------------------------------
+
+@router.chat_join_request()
+async def on_join_request(update: ChatJoinRequest) -> None:
+    g = state().group(update.chat.id, update.chat.title)
+    g["requests"] = int(g.get("requests", 0)) + 1
+    remember_member(g, update.from_user)
+
+    if g.get("auto_approve", True):
+        assert BOT is not None
+        try:
+            await BOT.approve_chat_join_request(
+                chat_id=update.chat.id, user_id=update.from_user.id
+            )
+            g["approved"] = int(g.get("approved", 0)) + 1
+        except (TelegramBadRequest, TelegramForbiddenError) as exc:
+            g["join_failed"] = int(g.get("join_failed", 0)) + 1
+            log.warning("approve failed chat=%s user=%s: %s", update.chat.id, update.from_user.id, exc)
+    await state().save()
+
+
+@router.chat_member()
+async def on_chat_member(update: ChatMemberUpdated) -> None:
+    g = state().group(update.chat.id, update.chat.title)
+    old_status = getattr(update.old_chat_member, "status", "")
+    new_status = getattr(update.new_chat_member, "status", "")
+    was_in = old_status in ("member", "administrator", "creator")
+    is_in = new_status in ("member", "administrator", "creator")
+    user = update.new_chat_member.user
+
+    if is_in and not was_in:
+        g["joined"] = int(g.get("joined", 0)) + 1
+        remember_member(g, user)
+        if (
+            g.get("welcome_on", True)
+            and not getattr(user, "is_bot", False)
+            and not already_welcomed(update.chat.id, user.id)
+        ):
+            await safe_send(
+                update.chat.id,
+                welcome_text_for(g, f'<a href="tg://user?id={user.id}">{esc(display_name(user))}</a>'),
+            )
+    elif was_in and not is_in:
+        g["left"] = int(g.get("left", 0)) + 1
+    await state().save()
+
+
+@router.message(F.new_chat_members)
+async def on_new_members(message: Message) -> None:
+    """احتياطي: لو البوت مش أدمن، تليجرام ممكن تبعتله الرسالة دي بدل تحديث العضوية."""
+    g = state().group(message.chat.id, message.chat.title)
+    for user in message.new_chat_members or []:
+        if getattr(user, "is_bot", False):
+            continue
+        remember_member(g, user)
+        if g.get("welcome_on", True) and not already_welcomed(message.chat.id, user.id):
+            await safe_send(
+                message.chat.id,
+                welcome_text_for(g, f'<a href="tg://user?id={user.id}">{esc(display_name(user))}</a>'),
+            )
+    await state().save()
+
+
+# --------------------------------------------------------------------------
+# /stats و /export
+# --------------------------------------------------------------------------
+
+@router.message(Command("stats"))
+async def cmd_stats(message: Message) -> None:
+    if message.chat.type == "private":
+        await message.answer("الأمر ده بيشتغل جوه الجروب.")
+        return
+    g = state().group(message.chat.id, message.chat.title)
+    rights = await bot_rights(message.chat.id)
+    current = await member_count(message.chat.id)
+
+    lines = [
+        f"<b>أرقام {esc(message.chat.title or 'الجروب')}</b>",
+        "",
+        f"📥 طلبات دخول: <b>{g.get('requests', 0)}</b>",
+        f"✅ وافقت عليهم: <b>{g.get('approved', 0)}</b>",
+    ]
+    if g.get("join_failed"):
+        lines.append(f"⚠️ موافقات فشلت: <b>{g['join_failed']}</b>")
+    lines.append(f"👥 دخلوا (إشعارات تليجرام): <b>{g.get('joined', 0)}</b>")
+    lines.append(f"🚪 خرجوا: <b>{g.get('left', 0)}</b>")
+    if current is not None:
+        lines.append(f"🔢 الموجودين دلوقتي: <b>{current:,}</b>")
+    if not rights["is_admin"]:
+        lines.append("")
+        lines.append(
+            "<i>أنا مش أدمن هنا، فمش بشوف إشعارات الدخول. الرقم اللي يعتمد عليه "
+            "دلوقتي هو عدد الطلبات اللي وافقت عليها.</i>"
+        )
+    lines.append("")
+    lines.append("للتصدير: <code>/export</code>")
+    await message.answer("\n".join(lines))
+
+
+@router.message(Command("export"))
+async def cmd_export(message: Message) -> None:
+    if message.chat.type == "private":
+        await message.answer("الأمر ده بيشتغل جوه الجروب.")
+        return
+    if not await is_group_admin(message.chat.id, message.from_user.id):
+        await message.answer("الأمر ده للمشرفين بس.")
+        return
+    g = state().group(message.chat.id, message.chat.title)
+    if not g.get("members"):
+        await message.answer("لسه محدش دخل من اللينك.")
+        return
+    data = members_csv(g)
+    assert BOT is not None
+    await BOT.send_document(
+        message.chat.id,
+        BufferedInputFile(data, filename="members.csv"),
+        caption=f"اللي دخلوا: {len(g['members'])}",
+    )
+
+
+# --------------------------------------------------------------------------
+# إعدادات الترحيب والموافقة
+# --------------------------------------------------------------------------
+
+@router.message(Command("welcome"))
+async def cmd_welcome(message: Message, command: CommandObject) -> None:
+    if message.chat.type == "private":
+        await message.answer("الأمر ده بيشتغل جوه الجروب.")
+        return
+    if not await is_group_admin(message.chat.id, message.from_user.id):
+        await message.answer("الأمر ده للمشرفين بس.")
+        return
+    g = state().group(message.chat.id, message.chat.title)
+    arg = (command.args or "").strip().lower()
+    if arg in ("off", "ايقاف", "إيقاف"):
+        g["welcome_on"] = False
+    elif arg in ("on", "تشغيل"):
+        g["welcome_on"] = True
+    else:
+        await message.answer(
+            f"الترحيب دلوقتي: <b>{'شغال' if g.get('welcome_on', True) else 'مقفول'}</b>\n\n"
+            "لتشغيله: <code>/welcome on</code>\n"
+            "لقفله: <code>/welcome off</code>\n"
+            "لتغيير الكلام: <code>/welcometext أهلاً {name} 👋</code>"
+        )
+        return
+    await state().save()
+    await message.answer("تمام ✅")
+
+
+@router.message(Command("welcometext"))
+async def cmd_welcome_text(message: Message, command: CommandObject) -> None:
+    if message.chat.type == "private":
+        await message.answer("الأمر ده بيشتغل جوه الجروب.")
+        return
+    if not await is_group_admin(message.chat.id, message.from_user.id):
+        await message.answer("الأمر ده للمشرفين بس.")
+        return
+    g = state().group(message.chat.id, message.chat.title)
+    text = (command.args or "").strip()
+    if not text:
+        await message.answer(
+            "اكتب كلام الترحيب بعد الأمر، وحط <code>{name}</code> مكان اسم العضو.\n"
+            "مثال: <code>/welcometext أهلاً {name} 👋 نوّرت</code>\n"
+            "وللرجوع للافتراضي: <code>/welcometext -</code>"
+        )
+        return
+    g["welcome_text"] = None if text == "-" else text
+    await state().save()
+    await message.answer("تمام، حفظت كلام الترحيب ✅")
+
+
+@router.message(Command("autoapprove"))
+async def cmd_autoapprove(message: Message, command: CommandObject) -> None:
+    if message.chat.type == "private":
+        await message.answer("الأمر ده بيشتغل جوه الجروب.")
+        return
+    if not await is_group_admin(message.chat.id, message.from_user.id):
+        await message.answer("الأمر ده للمشرفين بس.")
+        return
+    g = state().group(message.chat.id, message.chat.title)
+    arg = (command.args or "").strip().lower()
+    if arg in ("off", "ايقاف", "إيقاف"):
+        g["auto_approve"] = False
+    elif arg in ("on", "تشغيل"):
+        g["auto_approve"] = True
+    else:
+        await message.answer(
+            f"الموافقة التلقائية: <b>{'شغالة' if g.get('auto_approve', True) else 'مقفولة'}</b>\n\n"
+            "تشغيل: <code>/autoapprove on</code>\n"
+            "قفل: <code>/autoapprove off</code> (ساعتها توافق انت من تليجرام)"
+        )
+        return
+    await state().save()
+    await message.answer("تمام ✅")
+
+
+@router.callback_query(F.data == "noop")
+async def cb_noop(cb: CallbackQuery) -> None:
+    await cb.answer()
+
+
+# --------------------------------------------------------------------------
+# التشغيل
+# --------------------------------------------------------------------------
+
+def build_dispatcher() -> Dispatcher:
+    dp = Dispatcher()
+    dp.include_router(router)
+    return dp
+
+
+async def on_startup(bot: Bot) -> None:
+    global BOT, ME_ID, ME_USERNAME
+    BOT = bot
+    me = await bot.get_me()
+    ME_ID = me.id
+    ME_USERNAME = me.username or ""
+    log.info("شغال كـ @%s (mode=%s) — الجروبات المسجلة: %d", ME_USERNAME, RUN_MODE, len(state().groups()))
+
+
+def build_webhook_app(dp: Dispatcher, bot: Bot):
+    from aiohttp import web
+    from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+
+    if not WEBHOOK_URL:
+        raise SystemExit("لازم تحط WEBHOOK_URL لو RUN_MODE=webhook")
+
+    async def health(_request: web.Request) -> web.Response:
+        return web.Response(text="ok")
+
+    app = web.Application()
+    app.router.add_get("/", health)
+    SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=WEBHOOK_SECRET or None).register(
+        app, path=WEBHOOK_PATH
+    )
+    setup_application(app, dp, bot=bot)
+    dp.startup.register(on_startup)
+
+    async def set_hook(_app: web.Application) -> None:
+        await bot.set_webhook(
+            url=f"{WEBHOOK_URL.rstrip('/')}{WEBHOOK_PATH}",
+            secret_token=WEBHOOK_SECRET or None,
+            allowed_updates=ALLOWED_UPDATES,
+            drop_pending_updates=False,
+        )
+
+    app.on_startup.append(set_hook)
+    return app
+
+
+def run_webhook(dp: Dispatcher, bot: Bot) -> None:
+    from aiohttp import web
+
+    web.run_app(build_webhook_app(dp, bot), host="0.0.0.0", port=PORT)
+
+
+async def run_polling(dp: Dispatcher, bot: Bot) -> None:
+    dp.startup.register(on_startup)
+    await bot.delete_webhook(drop_pending_updates=False)
+    await dp.start_polling(bot, allowed_updates=ALLOWED_UPDATES)
+
+
+def main() -> None:
+    global STATE
+    if not BOT_TOKEN:
+        raise SystemExit(
+            "مفيش BOT_TOKEN.\n"
+            "اعمل ملف .env جنب bot.py فيه سطر واحد:\n"
+            "BOT_TOKEN=التوكن_اللي_خدته_من_BotFather"
+        )
+    STATE = State(STATE_FILE)
+    bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    dp = build_dispatcher()
+    if RUN_MODE == "webhook":
+        run_webhook(dp, bot)
+    else:
+        try:
+            asyncio.run(run_polling(dp, bot))
+        except (KeyboardInterrupt, SystemExit):
+            log.info("قفلت البوت")
+
+
+if __name__ == "__main__":
+    main()
